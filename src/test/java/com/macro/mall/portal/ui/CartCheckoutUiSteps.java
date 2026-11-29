@@ -240,7 +240,7 @@ public class CartCheckoutUiSteps {
                 .post("/sso/login");
         assertThat(response.statusCode()).as("会员登录接口 HTTP 状态，响应：%s", response.asString()).isEqualTo(200);
         JsonPath json = response.jsonPath();
-        assertThat(json.get("code")).as("会员登录业务码，响应：%s", response.asString()).isEqualTo(200);
+        assertThat((Object) json.get("code")).as("会员登录业务码，响应：%s", response.asString()).isEqualTo(200);
         Object data = json.get("data");
         assertThat(data).as("登录响应 data 为空，响应：%s", response.asString()).isNotNull();
         if (data instanceof Map) {
@@ -304,7 +304,7 @@ public class CartCheckoutUiSteps {
                 .contentType(ContentType.JSON)
                 .body(body)
                 .post("/member/address/add");
-        assertThat(addResponse.jsonPath().get("code")).as("准备默认收货地址失败，响应：%s", addResponse.asString()).isEqualTo(200);
+        assertThat((Object) addResponse.jsonPath().get("code")).as("准备默认收货地址失败，响应：%s", addResponse.asString()).isEqualTo(200);
     }
 
     private void ensureCartHasItem(String authorization) {
@@ -336,7 +336,7 @@ public class CartCheckoutUiSteps {
                 .contentType(ContentType.JSON)
                 .body(item)
                 .post("/cart/add");
-        assertThat(addResponse.jsonPath().get("code")).as("准备购物车失败，响应：%s", addResponse.asString()).isEqualTo(200);
+        assertThat((Object) addResponse.jsonPath().get("code")).as("准备购物车失败，响应：%s", addResponse.asString()).isEqualTo(200);
     }
 
     private Object firstSkuId(JsonPath json) {
