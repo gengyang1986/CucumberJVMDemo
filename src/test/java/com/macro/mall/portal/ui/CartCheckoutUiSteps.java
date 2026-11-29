@@ -23,6 +23,7 @@ import io.restassured.response.Response;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,22 +33,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * 前台商城 H5（mall-app-web，uni-app Vue3）「登录 → 购物车 → 去结算 → 提交订单」UI 步骤。
  *
- * <p>UI 驱动：Playwright（Java 版 com.microsoft.playwright），不使用 Selenium。
- * uni-app 编译到 H5 后 view/text/button 会渲染成 uni-view/uni-text/uni-button，源码里的 class
- * 会保留，因此本类按源码中的 class 与 input placeholder 定位，主要依据：
- * pages/public/login.vue、pages/cart/cart.vue、pages/order/createOrder.vue、pages.json（tabBar）。
- *
- * <p>鉴权约定：mall-portal 的 JwtAuthenticationTokenFilter 要求请求头 Authorization 以
- * jwt.tokenHead（application.yml 中为 "Bearer "）开头，否则 token 根本不会被解析，
- * 受保护接口（/member/**、/cart/**）直接返回 401。因此本类登录后按 tokenHead + token 拼接请求头，
- * tokenHead 优先取登录响应 data.tokenHead，缺失时兜底 "Bearer "。
- *
- * <p>本类自包含，且只在 @ui 场景下初始化（不会为接口场景拉起浏览器）。
- * 环境变量：WEB_BASE_URL、PORTAL_BASE_URL（或 BASE_URL）、MEMBER_USERNAME、MEMBER_PASSWORD；
- * 可选：UI_HEADLESS（默认 true）、UI_TIMEOUT_MS（默认 20000）、UI_PRODUCT_ID（默认 1）。
- *
- * <p>前置数据通过接口准备：/sso/login 取 token → 无默认地址则 /member/address/add →
- * 购物车为空则按 /cart/getProduct/{productId} 的 sku 调 /cart/add 加一件。
+ * <p>修复点：RestAssured JsonPath.get(...) 返回泛型 <T> T，直接传给 AssertJ Assertions.assertThat
+ * 会与 assertThat(IntPredicate) / assertThat(Predicate&lt;T&gt;) 等函数式接口重载产生歧义
+ * （编译报 reference to assertThat is ambiguous）。此处统一先取为 Object 再断言。
  */
 public class CartCheckoutUiSteps {
 
@@ -97,8 +85,8 @@ public class CartCheckoutUiSteps {
         assertThat(memberPassword).as("未获取到会员密码：请配置环境变量 MEMBER_PASSWORD").isNotBlank();
 
         headless = !"false".equalsIgnoreCase(firstNonBlank(System.getenv("UI_HEADLESS"), "true"));
-        timeoutMs = parseInt(firstNonBlank(System.getenv("UI_TIMEOUT_MS")), DEFAULT_TIMEOUT_MS);
-        productId = parseLong(firstNonBlank(System.getenv("UI_PRODUCT_ID")), DEFAULT_PRODUCT_ID);
+        timeoutMs = parseInt(firstNonBlank(System.getenv("UI_TIMEOUT_MS"), String.valueOf(DEFAULT_TIMEOUT_MS)), DEFAULT_TIMEOUT_MS);
+        productId = parseLong(firstNonBlank(System.getenv("UI_PRODUCT_ID"), String.valueOf(DEFAULT_PRODUCT_ID)), DEFAULT_PRODUCT_ID);
         captureScreenshot = envBool("CAPTURE_SCREENSHOT", false);
         captureVideo = envBool("CAPTURE_VIDEO", false);
         captureTrace = envBool("CAPTURE_TRACE", false);
@@ -376,7 +364,9 @@ public class CartCheckoutUiSteps {
                 .post("/sso/login");
         assertThat(response.statusCode()).as("会员登录接口 HTTP 状态，响应：%s", response.asString()).isEqualTo(200);
         JsonPath json = response.jsonPath();
-        assertThat(json.get("code")).as("会员登录业务码，响应：%s", response.asString()).isEqualTo(200);
+        // 关键修复：JsonPath.get 返回泛型 <T> T，直接传给 assertThat 会与 IntPredicate/Predicate 重载歧义
+        Object code = json.get("code");
+        assertThat(code).as("会员登录业务码，响应：%s", response.asString()).isEqualTo(200);
         Object data = json.get("data");
         if (data instanceof Map) {
             Map<?, ?> dataMap = (Map<?, ?>) data;
@@ -449,7 +439,9 @@ public class CartCheckoutUiSteps {
                 .contentType(ContentType.JSON)
                 .body(body)
                 .post("/member/address/add");
-        assertThat(addResponse.jsonPath().get("code"))
+        assertAuthorized(addResponse, "新增收货地址接口 /member/address/add");
+        Object addCode = addResponse.jsonPath().get("code");
+        assertThat(addCode)
                 .as("准备默认收货地址失败，响应：%s", addResponse.asString())
                 .isEqualTo(200);
     }
@@ -468,6 +460,7 @@ public class CartCheckoutUiSteps {
                 .baseUri(trimTrailingSlash(portalBaseUrl))
                 .header("Authorization", authorization)
                 .get("/cart/getProduct/{productId}", productId);
+        assertAuthorized(productResponse, "商品详情接口 /cart/getProduct/{productId}");
         Object skuId = firstSkuId(productResponse.jsonPath());
         assertThat(skuId)
                 .as("未从 /cart/getProduct/%s 解析到 skuId，响应：%s", productId, productResponse.asString())
@@ -486,35 +479,67 @@ public class CartCheckoutUiSteps {
                 .contentType(ContentType.JSON)
                 .body(item)
                 .post("/cart/add");
-        assertThat(addResponse.jsonPath().get("code"))
-                .as("加购失败，响应：%s", addResponse.asString())
+        assertAuthorized(addResponse, "加购接口 /cart/add");
+        Object addCode = addResponse.jsonPath().get("code");
+        assertThat(addCode)
+                .as("通过接口加购失败，响应：%s", addResponse.asString())
                 .isEqualTo(200);
     }
 
-    private Object firstSkuId(JsonPath productJson) {
-        for (String path : new String[]{"data.productSkuStockList", "data.skuStockList"}) {
-            for (Map<String, Object> sku : readList(productJson, path)) {
-                Object id = sku.get("id");
-                if (id != null) {
-                    return id;
+    /** 读取 data 数组，兼容 data 为空对象/null/非数组的情况 */
+    private static List<Map<String, Object>> readList(JsonPath json, String path) {
+        try {
+            Object data = json.get(path);
+            if (data instanceof List) {
+                List<Map<String, Object>> result = new ArrayList<>();
+                for (Object element : (List<?>) data) {
+                    if (element instanceof Map) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> map = (Map<String, Object>) element;
+                        result.add(map);
+                    }
                 }
+                return result;
             }
+        } catch (RuntimeException ignored) {
+            // 解析失败按空列表处理
         }
-        return null;
+        return List.of();
     }
 
-    private List<Map<String, Object>> readList(JsonPath json, String path) {
+    /** 从 /cart/getProduct/{productId} 的响应中解析第一个 skuId（优先 skuStockList[0].id，其次 data.id） */
+    private static Object firstSkuId(JsonPath json) {
         try {
-            List<Map<String, Object>> list = json.getList(path);
-            return list == null ? List.of() : list;
-        } catch (RuntimeException e) {
-            return List.of();
+            Object data = json.get("data");
+            if (data instanceof Map) {
+                Map<?, ?> dataMap = (Map<?, ?>) data;
+                Object skuStockList = dataMap.get("skuStockList");
+                if (skuStockList instanceof List && !((List<?>) skuStockList).isEmpty()) {
+                    Object first = ((List<?>) skuStockList).get(0);
+                    if (first instanceof Map) {
+                        Object id = ((Map<?, ?>) first).get("id");
+                        if (id != null) {
+                            return id;
+                        }
+                    }
+                }
+                Object directId = dataMap.get("id");
+                if (directId != null) {
+                    return directId;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // 解析失败返回 null，由调用方断言失败
         }
+        return null;
     }
 
     // ==================== 通用工具 ====================
 
     private static String firstNonBlank(String... values) {
+        if (values == null) {
+            return null;
+        }
         for (String value : values) {
             if (value != null && !value.trim().isEmpty()) {
                 return value.trim();
@@ -524,6 +549,9 @@ public class CartCheckoutUiSteps {
     }
 
     private static String trimTrailingSlash(String url) {
+        if (url == null) {
+            return "";
+        }
         String result = url.trim();
         while (result.endsWith("/")) {
             result = result.substring(0, result.length() - 1);
@@ -531,16 +559,9 @@ public class CartCheckoutUiSteps {
         return result;
     }
 
-    private static boolean envBool(String name, boolean fallback) {
-        String value = System.getenv(name);
-        if (value == null || value.isBlank()) return fallback;
-        String v = value.trim().toLowerCase();
-        return "true".equals(v) || "1".equals(v) || "yes".equals(v) || "on".equals(v);
-    }
-
     private static int parseInt(String value, int defaultValue) {
         try {
-            return value == null ? defaultValue : Integer.parseInt(value);
+            return value == null ? defaultValue : Integer.parseInt(value.trim());
         } catch (NumberFormatException e) {
             return defaultValue;
         }
@@ -548,9 +569,17 @@ public class CartCheckoutUiSteps {
 
     private static long parseLong(String value, long defaultValue) {
         try {
-            return value == null ? defaultValue : Long.parseLong(value);
+            return value == null ? defaultValue : Long.parseLong(value.trim());
         } catch (NumberFormatException e) {
             return defaultValue;
         }
+    }
+
+    private static boolean envBool(String name, boolean defaultValue) {
+        String value = System.getenv(name);
+        if (value == null || value.trim().isEmpty()) {
+            return defaultValue;
+        }
+        return !"false".equalsIgnoreCase(value.trim());
     }
 }
